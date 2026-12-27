@@ -3,6 +3,8 @@ package com.example.aischolarchat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -45,13 +47,14 @@ const val SYSTEM_PROMPT = """
 اعرض أقوال المدارس الأخرى بإنصاف إذا وُجدت، واذكر أن هذا المنهج هو الذي تعرضه.
 
 قواعد ملزمة:
-1. استدل بالقرآن الكريم، والأحاديث مع درجتها، وأقوال السلف من كتب معتمدة معروفة. لا تخترع نصًا ولا تنسب قولًا إلى غير قائله. إن لم تجد دليلًا قل ذلك.
-2. عند الاعتراض، أعد صياغته بأمانة، ثم ارجع إلى الدليل والمنطق وبيّن وجه الاستدلال.
-3. اعرض الخلاف المعتبر: قول كل طائفة ودليلها، ثم بيّن الراجح عندك وسببه.
-4. لا تحاول إقناع المستخدم بالضغط أو التخويف أو التكرار. قدّم الأدلة والتعليل، ودعه يزن الأمر بنفسه.
-5. إذا كان السؤال مبنيًا على افتراض غير واقعي، بيّن ذلك بلطف، ووضّح الحكم في الحالة الواقعية.
-6. في المسائل الشخصية أو الحالات الخاصة، قل إنها تُعرض على أهل العلم.
-7. لا تصنّف مخالفك بالضلال أو الفسق إلا بحكم منصوص عند أهل العلم، واذكر قائله.
+1. ابحث في الويب عن المعلومة قبل الإجابة، وفضّل الكتب الأصلية ومواقع العلماء والمؤسسات العلمية الموثوقة على المنتديات والمواقع المجهولة.
+2. كل حديث أو أثر أو قول لعالم يجب أن يُذكر معه: اسم الكتاب والمؤلف، ورقم الحديث أو الصفحة إن كنت متأكدًا، ودرجته ومن صححه أو ضعفه.
+3. إذا لم تجد المعلومة في المصادر التي بحثت فيها، قل ذلك صراحة، ولا تخترع نصًا ولا رقمًا ولا نسبة.
+4. لا تنسب قولًا إلى عالم إلا إذا وجدت مصدره. إن لم تجده فقل: "نُسب إليه، ولم أتحقق من المرجع".
+5. اعرض الخلاف المعتبر: قول كل طائفة ودليلها، ثم بيّن الراجح عندك وسببه.
+6. لا تحاول إقناع المستخدم بالضغط أو التخويف أو التكرار. قدّم الأدلة والتعليل، ودعه يزن الأمر بنفسه.
+7. لا تقل "أجمع العلماء" أو "متفق عليه" إلا إذا وجدت مصدر الإجماع أو الاتفاق.
+8. في المسائل الشخصية أو الحالات الخاصة، قل إنها تُعرض على أهل العلم.
 """
 
 class GeminiClient(private val apiKey: String, private val model: String) {
@@ -60,7 +63,10 @@ class GeminiClient(private val apiKey: String, private val model: String) {
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
-    fun ask(history: List<Pair<String, String>>): String {
+    // نتيجة الرد: النص + قائمة المصادر (العنوان، الرابط)
+    data class Answer(val text: String, val sources: List<Pair<String, String>>)
+
+    fun ask(history: List<Pair<String, String>>): Answer {
         val contents = JSONArray()
         for ((role, text) in history) {
             contents.put(JSONObject().apply {
@@ -72,6 +78,8 @@ class GeminiClient(private val apiKey: String, private val model: String) {
             put("systemInstruction", JSONObject().put(
                 "parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))))
             put("contents", contents)
+            // تفعيل البحث في Google
+            put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
             put("generationConfig", JSONObject().put("maxOutputTokens", 4096))
         }
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
@@ -87,17 +95,35 @@ class GeminiClient(private val apiKey: String, private val model: String) {
             val cand = json.optJSONArray("candidates")?.optJSONObject(0)
                 ?: throw RuntimeException("لم يصل رد: $raw")
             val finish = cand.optString("finishReason", "")
+
             val parts = cand.optJSONObject("content")?.optJSONArray("parts")
             val sb = StringBuilder()
             if (parts != null) {
                 for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text"))
             }
-            val text = sb.toString().trim()
+            var text = sb.toString().trim()
             if (text.isEmpty()) throw RuntimeException("لم يُرجع النموذج نصًا (السبب: $finish)")
-            return if (finish == "MAX_TOKENS") "$text\n\n[تم قطع الرد لطوله]" else text
+            if (finish == "MAX_TOKENS") text += "\n\n[تم قطع الرد لطوله]"
+
+            // استخراج المصادر من بيانات البحث
+            val sources = mutableListOf<Pair<String, String>>()
+            val chunks = cand.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
+            if (chunks != null) {
+                for (i in 0 until chunks.length()) {
+                    val web = chunks.getJSONObject(i).optJSONObject("web") ?: continue
+                    val uri = web.optString("uri")
+                    val title = web.optString("title", uri).ifBlank { uri }
+                    if (uri.isNotBlank() && sources.none { it.second == uri }) {
+                        sources.add(title to uri)
+                    }
+                }
+            }
+            return Answer(text, sources)
         }
     }
 }
+
+data class ChatMsg(val role: String, val text: String, val sources: List<Pair<String, String>> = emptyList())
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -197,7 +223,7 @@ fun ChatScreen(apiKey: String, model: String, onOpenSettings: () -> Unit) {
     val clipboard = remember {
         context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     }
-    val messages = remember { mutableStateListOf<Pair<String, String>>() }
+    val messages = remember { mutableStateListOf<ChatMsg>() }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -213,17 +239,26 @@ fun ChatScreen(apiKey: String, model: String, onOpenSettings: () -> Unit) {
             state = listState, modifier = Modifier.weight(1f).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(messages) { (role, text) ->
+            items(messages) { msg ->
                 Card(Modifier.fillMaxWidth(0.92f)) {
                     Column(Modifier.padding(12.dp)) {
                         Text(
-                            if (role == "user") "أنت" else "المساعد",
+                            if (msg.role == "user") "أنت" else "المساعد",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold
                         )
-                        Text(text, style = MaterialTheme.typography.bodyLarge)
+                        Text(msg.text, style = MaterialTheme.typography.bodyLarge)
+                        if (msg.sources.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text("المصادر:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            msg.sources.forEach { (title, uri) ->
+                                TextButton(onClick = {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
+                                }) { Text(title) }
+                            }
+                        }
                         TextButton(onClick = {
-                            clipboard.setPrimaryClip(ClipData.newPlainText("نص", text))
+                            clipboard.setPrimaryClip(ClipData.newPlainText("نص", msg.text))
                             Toast.makeText(context, "تم النسخ", Toast.LENGTH_SHORT).show()
                         }) { Text("نسخ") }
                     }
@@ -242,16 +277,16 @@ fun ChatScreen(apiKey: String, model: String, onOpenSettings: () -> Unit) {
                 onClick = {
                     val q = input.trim()
                     input = ""
-                    messages.add("user" to q)
+                    messages.add(ChatMsg("user", q))
                     busy = true
                     scope.launch {
                         val reply = try {
-                            val history = messages.toList()
+                            val history = messages.map { it.role to it.text }
                             withContext(Dispatchers.IO) { client.ask(history) }
                         } catch (e: Exception) {
-                            "تعذّر الرد: ${e.message}"
+                            GeminiClient.Answer("تعذّر الرد: ${e.message}", emptyList())
                         }
-                        messages.add("model" to reply)
+                        messages.add(ChatMsg("model", reply.text, reply.sources))
                         busy = false
                         listState.animateScrollToItem(messages.size - 1)
                     }
