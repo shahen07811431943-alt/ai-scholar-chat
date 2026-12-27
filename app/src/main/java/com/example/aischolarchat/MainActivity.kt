@@ -1,6 +1,10 @@
 package com.example.aischolarchat
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -11,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -31,6 +36,9 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 const val DEFAULT_MODEL = "gemini-2.5-flash"
+const val PREFS_NAME = "scholar_prefs"
+const val PREF_API_KEY = "api_key"
+const val PREF_MODEL = "model_name"
 
 const val SYSTEM_PROMPT = """
 أنت مساعد علمي في العلوم الشرعية، تعرض فهم أهل السنة والجماعة على منهج السلف الصالح.
@@ -64,6 +72,7 @@ class GeminiClient(private val apiKey: String, private val model: String) {
             put("systemInstruction", JSONObject().put(
                 "parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))))
             put("contents", contents)
+            put("generationConfig", JSONObject().put("maxOutputTokens", 4096))
         }
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
         val request = Request.Builder()
@@ -75,9 +84,17 @@ class GeminiClient(private val apiKey: String, private val model: String) {
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw RuntimeException("خطأ ${resp.code}: $raw")
             val json = JSONObject(raw)
-            return json.getJSONArray("candidates")
-                .getJSONObject(0).getJSONObject("content")
-                .getJSONArray("parts").getJSONObject(0).getString("text")
+            val cand = json.optJSONArray("candidates")?.optJSONObject(0)
+                ?: throw RuntimeException("لم يصل رد: $raw")
+            val finish = cand.optString("finishReason", "")
+            val parts = cand.optJSONObject("content")?.optJSONArray("parts")
+            val sb = StringBuilder()
+            if (parts != null) {
+                for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text"))
+            }
+            val text = sb.toString().trim()
+            if (text.isEmpty()) throw RuntimeException("لم يُرجع النموذج نصًا (السبب: $finish)")
+            return if (finish == "MAX_TOKENS") "$text\n\n[تم قطع الرد لطوله]" else text
         }
     }
 }
@@ -97,31 +114,58 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun AppRoot() {
-    var apiKey by remember { mutableStateOf("") }
-    var model by remember { mutableStateOf(DEFAULT_MODEL) }
-    var configured by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    var apiKey by remember { mutableStateOf(prefs.getString(PREF_API_KEY, "") ?: "") }
+    var model by remember {
+        mutableStateOf(prefs.getString(PREF_MODEL, DEFAULT_MODEL) ?: DEFAULT_MODEL)
+    }
+    var configured by remember { mutableStateOf(apiKey.isNotBlank()) }
 
     if (!configured) {
         SettingsScreen(
-            apiKey = apiKey, model = model,
-            onKeyChange = { apiKey = it }, onModelChange = { model = it },
-            onSave = { if (apiKey.isNotBlank()) configured = true }
+            apiKey = apiKey,
+            model = model,
+            onKeyChange = { apiKey = it },
+            onModelChange = { model = it },
+            onSave = {
+                if (apiKey.isNotBlank()) {
+                    val cleanModel = model.trim().ifBlank { DEFAULT_MODEL }
+                    prefs.edit()
+                        .putString(PREF_API_KEY, apiKey.trim())
+                        .putString(PREF_MODEL, cleanModel)
+                        .apply()
+                    model = cleanModel
+                    configured = true
+                }
+            },
+            onClearKey = {
+                prefs.edit().remove(PREF_API_KEY).apply()
+                apiKey = ""
+            }
         )
     } else {
-        ChatScreen(apiKey = apiKey.trim(), model = model.trim().ifBlank { DEFAULT_MODEL },
-            onOpenSettings = { configured = false })
+        ChatScreen(
+            apiKey = apiKey.trim(),
+            model = model.trim().ifBlank { DEFAULT_MODEL },
+            onOpenSettings = { configured = false }
+        )
     }
 }
 
 @Composable
 fun SettingsScreen(
-    apiKey: String, model: String,
-    onKeyChange: (String) -> Unit, onModelChange: (String) -> Unit, onSave: () -> Unit
+    apiKey: String,
+    model: String,
+    onKeyChange: (String) -> Unit,
+    onModelChange: (String) -> Unit,
+    onSave: () -> Unit,
+    onClearKey: () -> Unit
 ) {
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("الإعدادات", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text(
-            "أدخل مفتاح API الخاص بك. يُحفظ في التطبيق فقط ولا يُرسل إلا إلى مزود النموذج.",
+            "أدخل مفتاح API الخاص بك. يُحفظ في التطبيق على جهازك فقط ولا يُرسل إلا إلى مزود النموذج.",
             style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Start
         )
         OutlinedTextField(
@@ -138,6 +182,7 @@ fun SettingsScreen(
         )
         Text("الافتراضي: $DEFAULT_MODEL", style = MaterialTheme.typography.bodySmall)
         Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("حفظ والبدء") }
+        TextButton(onClick = onClearKey, modifier = Modifier.fillMaxWidth()) { Text("مسح المفتاح المحفوظ") }
         Spacer(Modifier.height(8.dp))
         Text(
             "هذا التطبيق للمعرفة العلمية، وليس بديلًا عن الفتوى. المسائل الشخصية تُعرض على أهل العلم.",
@@ -148,6 +193,10 @@ fun SettingsScreen(
 
 @Composable
 fun ChatScreen(apiKey: String, model: String, onOpenSettings: () -> Unit) {
+    val context = LocalContext.current
+    val clipboard = remember {
+        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    }
     val messages = remember { mutableStateListOf<Pair<String, String>>() }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -167,9 +216,16 @@ fun ChatScreen(apiKey: String, model: String, onOpenSettings: () -> Unit) {
             items(messages) { (role, text) ->
                 Card(Modifier.fillMaxWidth(0.92f)) {
                     Column(Modifier.padding(12.dp)) {
-                        Text(if (role == "user") "أنت" else "المساعد",
-                            style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (role == "user") "أنت" else "المساعد",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
                         Text(text, style = MaterialTheme.typography.bodyLarge)
+                        TextButton(onClick = {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("نص", text))
+                            Toast.makeText(context, "تم النسخ", Toast.LENGTH_SHORT).show()
+                        }) { Text("نسخ") }
                     }
                 }
             }
