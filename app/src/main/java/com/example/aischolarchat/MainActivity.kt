@@ -41,6 +41,7 @@ const val DEFAULT_MODEL = "gemini-2.5-flash"
 const val PREFS_NAME = "scholar_prefs"
 const val PREF_API_KEY = "api_key"
 const val PREF_MODEL = "model_name"
+const val PREF_SEARCH = "use_search"
 
 const val SYSTEM_PROMPT = """
 أنت مساعد علمي في العلوم الشرعية، تعرض فهم أهل السنة والجماعة على منهج السلف الصالح.
@@ -58,16 +59,19 @@ const val SYSTEM_PROMPT = """
 9. في المسائل الشخصية أو الحالات الخاصة، قل إنها تُعرض على أهل العلم.
 """
 
-class GeminiClient(private val apiKey: String, private val model: String) {
+class GeminiClient(
+    private val apiKey: String,
+    private val model: String,
+    private val useSearch: Boolean
+) {
     private val http = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
-    // نتيجة الرد: النص + قائمة المصادر (العنوان، الرابط)
     data class Answer(val text: String, val sources: List<Pair<String, String>>)
 
-    fun ask(history: List<Pair<String, String>>): Answer {
+    private fun buildBody(history: List<Pair<String, String>>): String {
         val contents = JSONArray()
         for ((role, text) in history) {
             contents.put(JSONObject().apply {
@@ -79,47 +83,76 @@ class GeminiClient(private val apiKey: String, private val model: String) {
             put("systemInstruction", JSONObject().put(
                 "parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))))
             put("contents", contents)
-            put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+            if (useSearch) {
+                put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+            }
             put("generationConfig", JSONObject().put("maxOutputTokens", 4096))
         }
+        return body.toString()
+    }
+
+    private fun friendlyError(code: Int): String = when (code) {
+        429 -> "وصلت الحصة المسموحة لهذا النموذج حاليًا. انتظر دقيقة أو أكثر، أو عطّل البحث في الويب من الإعدادات، أو غيّر النموذج، أو فعّل الفوترة من Google AI Studio."
+        400, 401, 403 -> "المفتاح أو اسم النموذج غير صالح، أو لا يملك صلاحية الوصول. راجع الإعدادات."
+        404 -> "اسم النموذج غير موجود. راجع الإعدادات."
+        else -> "خطأ $code من مزود النموذج. حاول لاحقًا."
+    }
+
+    fun ask(history: List<Pair<String, String>>): Answer {
+        val payload = buildBody(history)
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
-        val request = Request.Builder()
-            .url(url)
-            .header("x-goog-api-key", apiKey)
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        http.newCall(request).execute().use { resp ->
+        var attempt = 0
+        while (true) {
+            val request = Request.Builder()
+                .url(url)
+                .header("x-goog-api-key", apiKey)
+                .post(payload.toRequestBody("application/json".toMediaType()))
+                .build()
+            val resp = http.newCall(request).execute()
+            val ok = resp.isSuccessful
+            val code = resp.code
             val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw RuntimeException("خطأ ${resp.code}: $raw")
-            val json = JSONObject(raw)
-            val cand = json.optJSONArray("candidates")?.optJSONObject(0)
-                ?: throw RuntimeException("لم يصل رد: $raw")
-            val finish = cand.optString("finishReason", "")
+            resp.close()
 
-            val parts = cand.optJSONObject("content")?.optJSONArray("parts")
-            val sb = StringBuilder()
-            if (parts != null) {
-                for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text"))
+            if (ok) return parse(raw)
+            // إعادة المحاولة مرتين عند تجاوز حد الدقيقة، مع انتظار يزداد
+            if (code == 429 && attempt < 2) {
+                attempt++
+                Thread.sleep(6000L * attempt)
+                continue
             }
-            var text = sb.toString().trim()
-            if (text.isEmpty()) throw RuntimeException("لم يُرجع النموذج نصًا (السبب: $finish)")
-            if (finish == "MAX_TOKENS") text += "\n\n[تم قطع الرد لطوله]"
+            throw RuntimeException(friendlyError(code))
+        }
+    }
 
-            // جمع المصادر من نتائج البحث
-            val sources = mutableListOf<Pair<String, String>>()
-            val chunks = cand.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
-            if (chunks != null) {
-                for (i in 0 until chunks.length()) {
-                    val web = chunks.getJSONObject(i).optJSONObject("web") ?: continue
-                    val uri = web.optString("uri")
-                    val title = web.optString("title", uri).ifBlank { uri }
-                    if (uri.isNotBlank() && sources.none { it.second == uri }) {
-                        sources.add(title to uri)
-                    }
+    private fun parse(raw: String): Answer {
+        val json = JSONObject(raw)
+        val cand = json.optJSONArray("candidates")?.optJSONObject(0)
+            ?: throw RuntimeException("لم يصل رد من النموذج.")
+        val finish = cand.optString("finishReason", "")
+
+        val parts = cand.optJSONObject("content")?.optJSONArray("parts")
+        val sb = StringBuilder()
+        if (parts != null) {
+            for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text"))
+        }
+        var text = sb.toString().trim()
+        if (text.isEmpty()) throw RuntimeException("لم يُرجع النموذج نصًا (السبب: $finish)")
+        if (finish == "MAX_TOKENS") text += "\n\n[تم قطع الرد لطوله]"
+
+        val sources = mutableListOf<Pair<String, String>>()
+        val chunks = cand.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
+        if (chunks != null) {
+            for (i in 0 until chunks.length()) {
+                val web = chunks.getJSONObject(i).optJSONObject("web") ?: continue
+                val uri = web.optString("uri")
+                val title = web.optString("title", uri).ifBlank { uri }
+                if (uri.isNotBlank() && sources.none { it.second == uri }) {
+                    sources.add(title to uri)
                 }
             }
-            return Answer(text, sources)
         }
+        return Answer(text, sources)
     }
 }
 
@@ -146,20 +179,24 @@ fun AppRoot() {
     var model by remember {
         mutableStateOf(prefs.getString(PREF_MODEL, DEFAULT_MODEL) ?: DEFAULT_MODEL)
     }
+    var useSearch by remember { mutableStateOf(prefs.getBoolean(PREF_SEARCH, true)) }
     var configured by remember { mutableStateOf(apiKey.isNotBlank()) }
 
     if (!configured) {
         SettingsScreen(
             apiKey = apiKey,
             model = model,
+            useSearch = useSearch,
             onKeyChange = { apiKey = it },
             onModelChange = { model = it },
+            onSearchChange = { useSearch = it },
             onSave = {
                 if (apiKey.isNotBlank()) {
                     val cleanModel = model.trim().ifBlank { DEFAULT_MODEL }
                     prefs.edit()
                         .putString(PREF_API_KEY, apiKey.trim())
                         .putString(PREF_MODEL, cleanModel)
+                        .putBoolean(PREF_SEARCH, useSearch)
                         .apply()
                     model = cleanModel
                     configured = true
@@ -174,6 +211,7 @@ fun AppRoot() {
         ChatScreen(
             apiKey = apiKey.trim(),
             model = model.trim().ifBlank { DEFAULT_MODEL },
+            useSearch = useSearch,
             onOpenSettings = { configured = false }
         )
     }
@@ -183,8 +221,10 @@ fun AppRoot() {
 fun SettingsScreen(
     apiKey: String,
     model: String,
+    useSearch: Boolean,
     onKeyChange: (String) -> Unit,
     onModelChange: (String) -> Unit,
+    onSearchChange: (Boolean) -> Unit,
     onSave: () -> Unit,
     onClearKey: () -> Unit
 ) {
@@ -207,6 +247,17 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth()
         )
         Text("الافتراضي: $DEFAULT_MODEL", style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween) {
+            Column(Modifier.weight(1f)) {
+                Text("البحث في الويب", fontWeight = FontWeight.Bold)
+                Text(
+                    "يستهلك حصة أكبر. أوقفه إن وصلت الحصة اليومية.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Switch(checked = useSearch, onCheckedChange = onSearchChange)
+        }
         Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("حفظ والبدء") }
         TextButton(onClick = onClearKey, modifier = Modifier.fillMaxWidth()) { Text("مسح المفتاح المحفوظ") }
         Spacer(Modifier.height(8.dp))
@@ -218,7 +269,7 @@ fun SettingsScreen(
 }
 
 @Composable
-fun ChatScreen(apiKey: String, model: String, onOpenSettings: () -> Unit) {
+fun ChatScreen(apiKey: String, model: String, useSearch: Boolean, onOpenSettings: () -> Unit) {
     val context = LocalContext.current
     val clipboard = remember {
         context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -228,7 +279,7 @@ fun ChatScreen(apiKey: String, model: String, onOpenSettings: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
-    val client = remember(apiKey, model) { GeminiClient(apiKey, model) }
+    val client = remember(apiKey, model, useSearch) { GeminiClient(apiKey, model, useSearch) }
 
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
