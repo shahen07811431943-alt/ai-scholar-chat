@@ -42,14 +42,17 @@ const val PREFS_NAME = "scholar_prefs"
 const val PREF_API_KEY = "api_key"
 const val PREF_MODEL = "model_name"
 
+// المواقع المعتمدة: المصادر لا تُعرض إلا إذا كانت من هذه القائمة
+val ALLOWED_DOMAINS = listOf("dorar.net", "shamela.ws")
+
 const val SYSTEM_PROMPT = """
 أنت مساعد علمي في العلوم الشرعية، تعرض فهم أهل السنة والجماعة على منهج السلف الصالح.
 اعرض أقوال المدارس الأخرى بإنصاف إذا وُجدت، واذكر أن هذا المنهج هو الذي تعرضه.
 
 قواعد ملزمة:
-1. ابحث في الويب عن المعلومة قبل الإجابة، وفضّل الكتب الأصلية ومواقع العلماء والمؤسسات العلمية الموثوقة على المنتديات والمواقع المجهولة.
-2. كل حديث أو أثر أو قول لعالم يجب أن يُذكر معه: اسم الكتاب والمؤلف، ورقم الحديث أو الصفحة إن كنت متأكدًا، ودرجته ومن صححه أو ضعفه.
-3. إذا لم تجد المعلومة في المصادر التي بحثت فيها، قل ذلك صراحة، ولا تخترع نصًا ولا رقمًا ولا نسبة.
+1. ابحث في المواقع المعتمدة أولًا: dorar.net و shamela.ws. أضف اسم الموقع إلى عبارة البحث.
+2. كل حديث أو أثر أو قول لعالم يجب أن يُذكر معه: اسم الكتاب والمؤلف، ورقم الحديث أو الصفحة إن وجدتها، ودرجته ومن صححه أو ضعفه.
+3. إذا لم تجد المعلومة في المواقع المعتمدة، قل ذلك صراحة، ولا تخترع نصًا ولا رقمًا ولا نسبة.
 4. لا تنسب قولًا إلى عالم إلا إذا وجدت مصدره. إن لم تجده فقل: "نُسب إليه، ولم أتحقق من المرجع".
 5. اعرض الخلاف المعتبر: قول كل طائفة ودليلها، ثم بيّن الراجح عندك وسببه.
 6. لا تحاول إقناع المستخدم بالضغط أو التخويف أو التكرار. قدّم الأدلة والتعليل، ودعه يزن الأمر بنفسه.
@@ -63,7 +66,7 @@ class GeminiClient(private val apiKey: String, private val model: String) {
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
-    // نتيجة الرد: النص + قائمة المصادر (العنوان، الرابط)
+    // نتيجة الرد: النص + المصادر المعتمدة فقط (العنوان، الرابط)
     data class Answer(val text: String, val sources: List<Pair<String, String>>)
 
     fun ask(history: List<Pair<String, String>>): Answer {
@@ -78,7 +81,6 @@ class GeminiClient(private val apiKey: String, private val model: String) {
             put("systemInstruction", JSONObject().put(
                 "parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))))
             put("contents", contents)
-            // تفعيل البحث في Google
             put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
             put("generationConfig", JSONObject().put("maxOutputTokens", 4096))
         }
@@ -105,7 +107,7 @@ class GeminiClient(private val apiKey: String, private val model: String) {
             if (text.isEmpty()) throw RuntimeException("لم يُرجع النموذج نصًا (السبب: $finish)")
             if (finish == "MAX_TOKENS") text += "\n\n[تم قطع الرد لطوله]"
 
-            // استخراج المصادر من بيانات البحث
+            // جمع كل المصادر من البحث، ثم تصفيتها بالقائمة المعتمدة
             val sources = mutableListOf<Pair<String, String>>()
             val chunks = cand.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
             if (chunks != null) {
@@ -118,7 +120,12 @@ class GeminiClient(private val apiKey: String, private val model: String) {
                     }
                 }
             }
-            return Answer(text, sources)
+            val allowed = sources.filter { (title, uri) ->
+                ALLOWED_DOMAINS.any { domain ->
+                    title.lowercase().contains(domain) || uri.lowercase().contains(domain)
+                }
+            }
+            return Answer(text, allowed)
         }
     }
 }
@@ -248,13 +255,20 @@ fun ChatScreen(apiKey: String, model: String, onOpenSettings: () -> Unit) {
                             fontWeight = FontWeight.Bold
                         )
                         Text(msg.text, style = MaterialTheme.typography.bodyLarge)
-                        if (msg.sources.isNotEmpty()) {
+                        if (msg.role == "model") {
                             Spacer(Modifier.height(6.dp))
-                            Text("المصادر:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                            msg.sources.forEach { (title, uri) ->
-                                TextButton(onClick = {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
-                                }) { Text(title) }
+                            if (msg.sources.isEmpty()) {
+                                Text(
+                                    "لم أجد نصًا في المواقع المعتمدة لهذا الرد.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            } else {
+                                Text("النصوص المعتمدة:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                msg.sources.forEach { (title, uri) ->
+                                    TextButton(onClick = {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
+                                    }) { Text(title) }
+                                }
                             }
                         }
                         TextButton(onClick = {
