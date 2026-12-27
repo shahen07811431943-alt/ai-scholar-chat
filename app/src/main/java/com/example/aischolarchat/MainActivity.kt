@@ -43,6 +43,9 @@ const val PREF_API_KEY = "api_key"
 const val PREF_MODEL = "model_name"
 const val PREF_SEARCH = "use_search"
 
+// عدد الرسائل الأخيرة التي تُرسل مع كل سؤال لتقليل استهلاك التوكنات
+const val HISTORY_LIMIT = 6
+
 const val SYSTEM_PROMPT = """
 أنت مساعد علمي في العلوم الشرعية، تعرض فهم أهل السنة والجماعة على منهج السلف الصالح.
 اعرض أقوال المدارس الأخرى بإنصاف إذا وُجدت، واذكر أن هذا المنهج هو الذي تعرضه.
@@ -86,7 +89,7 @@ class GeminiClient(
             if (useSearch) {
                 put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
             }
-            put("generationConfig", JSONObject().put("maxOutputTokens", 4096))
+            put("generationConfig", JSONObject().put("maxOutputTokens", 2048))
         }
         return body.toString()
     }
@@ -332,7 +335,8 @@ fun ChatScreen(apiKey: String, model: String, useSearch: Boolean, onOpenSettings
                     busy = true
                     scope.launch {
                         val reply = try {
-                            val history = messages.map { it.role to it.text }
+                            // نرسل آخر رسائل فقط، والسؤال الحالي هو آخرها دائمًا
+                            val history = messages.map { it.role to it.text }.takeLast(HISTORY_LIMIT)
                             withContext(Dispatchers.IO) { client.ask(history) }
                         } catch (e: Exception) {
                             GeminiClient.Answer("تعذّر الرد: ${e.message}", emptyList())
